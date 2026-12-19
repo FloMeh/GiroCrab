@@ -195,6 +195,20 @@ fn day_parts(v: &Value) -> (Option<u32>, Option<u32>, Option<i32>) {
     (day, month, year)
 }
 
+/// Value date named in a booking text (`vermögenswirksame Leistung (Wertstellung
+/// 31.12.2024)`): the portal lists such a booking without month and day. Only a
+/// full `dd.mm.yyyy` counts.
+fn value_date_in_subject(subject: &str) -> Option<(u32, u32, i32)> {
+    let rest = subject.split_once("Wertstellung")?.1.trim_start();
+    let token = rest
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    match day_parts(&Value::String(token.into())) {
+        (Some(d), Some(m), Some(y)) => Some((d, m, y)),
+        _ => None,
+    }
+}
+
 /// A booking: an object with an amount and a day or date. It must also carry
 /// a `subject`; one without is rejected (see `collect_bookings`), so a total
 /// that looks like a booking can never be imported as one.
@@ -245,7 +259,16 @@ fn collect_bookings(
             }
             let (year, month) = narrow((year, month), level_date(obj));
             let field = obj.get("day").or_else(|| obj.get("date"));
-            let (day, d_month, d_year) = field.map_or((None, None, None), day_parts);
+            let (mut day, mut d_month, mut d_year) = field.map_or((None, None, None), day_parts);
+            // Without a day the booking text may still name the date in full.
+            if day.is_none()
+                && let Some((d, m, y)) = obj
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .and_then(value_date_in_subject)
+            {
+                (day, d_month, d_year) = (Some(d), Some(m), Some(y));
+            }
             let y = d_year.or(year).ok_or_else(invalid)?;
             let m = d_month.or(month).ok_or_else(invalid)?;
             let d = day.ok_or_else(invalid)?;
@@ -597,6 +620,49 @@ mod tests {
             &json!({"version": 1, "contracts": contracts}).to_string(),
             TODAY,
         )
+    }
+
+    /// #290 follow-up: a VL credit listed in the next year without month and day takes
+    /// the value date from its text; without one the import still stops.
+    #[test]
+    fn booking_without_day_takes_the_value_date_from_its_text() {
+        let tx = |subject: &str| {
+            json!([{"year": 2025, "saldo": "&#43; 90,00", "month": [
+                {"name": "", "fullname": "", "entries": [
+                    {"amount": "&#43; 40,00", "subject": subject, "day": ""}]},
+                {"name": "Dez", "fullname": "Dezember", "entries": [
+                    {"amount": "&#43; 50,00", "subject": "Sparrate", "day": 2}]}]}])
+        };
+        let r = parse(json!([contract(
+            "0012345600101",
+            "Bausparvertrag Sparphase",
+            "&#43; 90,00",
+            tx("vermögenswirksame Leistung (Wertstellung 31.12.2024)")
+        )]))
+        .unwrap();
+        let dates: Vec<&str> = r
+            .transactions
+            .iter()
+            .map(|t| t.booking_date.as_str())
+            .collect();
+        assert_eq!(dates, ["2024-12-31", "2025-12-02"]);
+        assert_eq!(r.transactions[0].amount_cents, 4_000);
+        for subject in [
+            "vermögenswirksame Leistung",
+            "Wertstellung 31.12.",
+            "Wertstellung 32.12.2024",
+        ] {
+            assert!(
+                parse(json!([contract(
+                    "0012345600101",
+                    "Bausparvertrag Sparphase",
+                    "&#43; 90,00",
+                    tx(subject)
+                )]))
+                .is_err(),
+                "{subject}"
+            );
+        }
     }
 
     #[test]
